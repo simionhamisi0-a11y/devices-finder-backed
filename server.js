@@ -1,86 +1,90 @@
-const express = require('express');
-const bodyParser = require('body-parser');
-const sqlite3 = require('sqlite3').verbose();
-const cors = require('cors');
+const express = require("express");
+const cors = require("cors");
 
 const app = express();
-
 const PORT = process.env.PORT || 3000;
 
-// Mfumo wa kuruhusu seva ipokee data za mtindo wa JSON
 app.use(cors());
-app.use(bodyParser.json());
-app.use(express.static('public'));
+app.use(express.json({ limit: "15mb" }));
 
-// Anzisha au fungua Hifadhidata (Database) ya SQLite
-const db = new sqlite3.Database('./vifaa.db', (err) => {
-    if (err) {
-        console.error("Imeshindwa kufungua database:", err.message);
-    } else {
-        console.log("Database imeunganishwa kikamilifu.");
-    }
+// Hifadhi ya kumbukumbu (kwa uzalishaji mkubwa unaweza kuunganisha PostgreSQL/SQLite)
+const devices = new Map();
+const deviceHistory = new Map();
+const intruderPhotos = new Map();
+
+app.post("/api/update-location", (req, res) => {
+  const { id, jina_la_kifaa, latitude, longitude, accuracy } = req.body || {};
+
+  if (!id || typeof latitude !== "number" || typeof longitude !== "number") {
+    return res.status(400).json({ error: "id, latitude, na longitude zinahitajika." });
+  }
+
+  const muda_wa_sasa = new Date().toISOString();
+  const record = {
+    id,
+    jina_la_kifaa: jina_la_kifaa || "Kifaa",
+    latitude,
+    longitude,
+    accuracy: typeof accuracy === "number" ? accuracy : 25,
+    muda_wa_sasa
+  };
+
+  devices.set(id, record);
+
+  const hist = deviceHistory.get(id) || [];
+  hist.push({ latitude, longitude, accuracy: record.accuracy, muda_wa_sasa });
+  if (hist.length > 200) hist.shift();
+  deviceHistory.set(id, hist);
+
+  return res.json({ status: "ok", device: record });
 });
 
-// Tengeneza jedwali la kuhifadhi vifaa kama halipo
-db.run(`CREATE TABLE IF NOT EXISTS maeneo (
-    id TEXT PRIMARY KEY,
-    jina_la_kifaa TEXT,
-    latitude REAL,
-    longitude REAL,
-    muda_wa_sasa TEXT
-)`);
-
-// 1. ENDPOINT YA KUPOKEA DATA (Kutoka kwenye Simu/App)
-app.post('/api/update-location', (req, res) => {
-    const { id, jina_la_kifaa, latitude, longitude } = req.body;
-    const muda = new Date().toISOString();
-
-    const sql = `INSERT INTO maeneo (id, jina_la_kifaa, latitude, longitude, muda_wa_sasa)
-                 VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET 
-                 jina_la_kifaa=excluded.jina_la_kifaa,
-                 latitude=excluded.latitude, 
-                 longitude=excluded.longitude, 
-                 muda_wa_sasa=excluded.muda_wa_sasa`;
-
-    db.run(sql, [id, jina_la_kifaa, latitude, longitude, muda], function(err) {
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        res.json({ message: "Eneo la kifaa limebadirishwa kikamilifu!" });
-    });
+app.get("/api/get-all-devices", (req, res) => {
+  const vifaa = Array.from(devices.values());
+  return res.json({ vifaa });
 });
 
-// 2. ENDPOINT YA KUTOA DATA YA KIFAA KIMOJA (Kwa ajili ya Ramani)
-app.get('/api/get-location/:id', (req, res) => {
-    const kifaaId = req.params.id;
-    const sql = `SELECT * FROM maeneo WHERE id = ?`;
-
-    db.get(sql, [kifaaId], (err, row) => {
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        if (!row) {
-            return res.status(404).json({ message: "Kifaa hakijapatikana." });
-        }
-        res.json(row);
-    });
-});
-app.get('/', (req, res) => {
-    res.send('Ulinzi Backend Server is running successfully! 🚀');
+app.get("/api/get-location/:id", (req, res) => {
+  const { id } = req.params;
+  const device = devices.get(id);
+  if (!device) {
+    return res.status(404).json({ error: "Kifaa hakijapatikana." });
+  }
+  return res.json({
+    ...device,
+    history: deviceHistory.get(id) || []
+  });
 });
 
-// 3. ENDPOINT YA KUTOA ORODHA YA VIFAA VYOTE (Kwa ajili ya Dropdown ya Dashboard)
-app.get('/api/get-all-devices', (req, res) => {
-    db.all("SELECT id, jina_la_kifaa, muda_wa_sasa FROM maeneo", [], (err, rows) => {
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        res.json({ vifaa: rows });
-    });
+app.post("/api/upload-intruder-photo", (req, res) => {
+  const { id, jina_la_kifaa, sababu, image_base64 } = req.body || {};
+
+  if (!id || !image_base64) {
+    return res.status(400).json({ error: "id na image_base64 zinahitajika." });
+  }
+
+  const photoRecord = {
+    id,
+    jina_la_kifaa: jina_la_kifaa || "Kifaa",
+    sababu: sababu || "Makosa ya nenosiri",
+    image_base64,
+    muda_wa_sasa: new Date().toISOString()
+  };
+
+  const list = intruderPhotos.get(id) || [];
+  list.unshift(photoRecord);
+  if (list.length > 20) list.pop();
+  intruderPhotos.set(id, list);
+
+  return res.json({ status: "ok", photo: { id, muda_wa_sasa: photoRecord.muda_wa_sasa } });
 });
 
-// Washa Seva
+app.get("/api/get-intruder-photos/:id", (req, res) => {
+  const { id } = req.params;
+  const photos = intruderPhotos.get(id) || [];
+  return res.json({ photos });
+});
+
 app.listen(PORT, () => {
-    console.log(`Seva inakimbia kwenye port ${PORT}`);
+  console.log(`Server running on port ${PORT}`);
 });
