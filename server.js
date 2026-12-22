@@ -8,7 +8,8 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
 
-const DATABASE_URL = process.env.DATABASE_URL;
+const DATABASE_URL = process.env.DATABASE_URL = process.env.DATABASE_URL ||
+"postgresql://devices_finder_db_user:eaSbv94oApCdbLl0t1IQcUcdw9rOm7gW@dpg-dcklg5btqb8s73f10vh0-a/devices_finder_db";
 if (!DATABASE_URL) {
     throw new Error("DATABASE_URL is missing in environment variables.");
 }
