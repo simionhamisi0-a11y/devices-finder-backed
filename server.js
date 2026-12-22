@@ -8,17 +8,37 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
 
-const DATABASE_URL =
-    process.env.DATABASE_URL ||
-    "postgresql://devices_finder_db_user:eaSbv94oApCdbLl0t1IQcUcdw9rOm7gW@dpg-dcklg5btqb8s73f10vh0-a/devices_finder_db";
+const DATABASE_URL = process.env.DATABASE_URL;
+if (!DATABASE_URL) {
+    throw new Error("DATABASE_URL is missing in environment variables.");
+}
 
 const JWT_SECRET = process.env.JWT_SECRET || "devices-finder-secret-change-me";
 const PORT = process.env.PORT || 3000;
+const ALLOWED_ROLES = new Set(["user", "admin"]);
 
 const pool = new Pool({
     connectionString: DATABASE_URL,
     ssl: { rejectUnauthorized: false }
 });
+
+async function seedAdmin() {
+    const adminEmail = (process.env.ADMIN_EMAIL || "").toLowerCase().trim();
+    const adminPassword = process.env.ADMIN_PASSWORD || "";
+    const adminName = (process.env.ADMIN_NAME || "System Admin").trim();
+
+    if (!adminEmail || !adminPassword) return;
+
+    const hash = await bcrypt.hash(adminPassword, 10);
+    await pool.query(
+        `INSERT INTO users (full_name, email, password_hash, role)
+         VALUES ($1, $2, $3, 'admin')
+         ON CONFLICT (email) DO UPDATE
+         SET role = 'admin', full_name = COALESCE(EXCLUDED.full_name, users.full_name)`,
+        [adminName, adminEmail, hash]
+    );
+    console.log(`Admin account ensured for ${adminEmail}`);
+}
 
 async function initDatabase() {
     await pool.query(`
@@ -66,15 +86,29 @@ async function initDatabase() {
             recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     `);
+
+    await seedAdmin();
     console.log("PostgreSQL tables ready.");
 }
 
-function authMiddleware(req, res, next) {
+// Middleware ya uthibitisho wa JWT (inavuta role ya sasa kutoka DB ili mabadiliko ya role yafanye kazi mara moja)
+async function authMiddleware(req, res, next) {
     const header = req.headers.authorization || "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : null;
-    if (!token) return res.status(401).json({ error: "Token inahitajika" });
+    if (!token) {
+        return res.status(401).json({ error: "Token inahitajika" });
+    }
+
     try {
-        req.user = jwt.verify(token, JWT_SECRET);
+        const decoded = jwt.verify(token, JWT_SECRET);
+        const result = await pool.query(
+            "SELECT id, full_name, email, role FROM users WHERE id = $1",
+            [decoded.id]
+        );
+        if (!result.rows.length) {
+            return res.status(401).json({ error: "Akaunti haipo" });
+        }
+        req.user = result.rows[0];
         next();
     } catch {
         return res.status(401).json({ error: "Token si sahihi au imeisha" });
@@ -88,6 +122,10 @@ function adminOnly(req, res, next) {
     next();
 }
 
+function canAccessDevice(req, ownerUserId) {
+    return req.user.role === "admin" || ownerUserId === req.user.id;
+}
+
 // Health check
 app.get("/", async (_req, res) => {
     try {
@@ -98,12 +136,16 @@ app.get("/", async (_req, res) => {
     }
 });
 
-// Auth: Register
+// Auth: Sajili mtumiaji (daima huanza na role = 'user')
 app.post("/api/auth/register", async (req, res) => {
     const { full_name, email, password } = req.body || {};
     if (!email || !password) {
         return res.status(400).json({ error: "Email na password zinahitajika" });
     }
+    if (String(password).length < 6) {
+        return res.status(400).json({ error: "Password iwe angalau herufi 6" });
+    }
+
     try {
         const hash = await bcrypt.hash(password, 10);
         const result = await pool.query(
@@ -121,12 +163,13 @@ app.post("/api/auth/register", async (req, res) => {
     }
 });
 
-// Auth: Login
+// Auth: Ingia (User au Admin)
 app.post("/api/auth/login", async (req, res) => {
     const { email, password } = req.body || {};
     if (!email || !password) {
         return res.status(400).json({ error: "Email na password zinahitajika" });
     }
+
     try {
         const result = await pool.query(
             "SELECT * FROM users WHERE email = $1",
@@ -136,11 +179,13 @@ app.post("/api/auth/login", async (req, res) => {
         if (!user || !(await bcrypt.compare(password, user.password_hash))) {
             return res.status(401).json({ error: "Taarifa za kuingia si sahihi" });
         }
+
         const token = jwt.sign(
             { id: user.id, role: user.role, email: user.email },
             JWT_SECRET,
             { expiresIn: "7d" }
         );
+
         res.json({
             token,
             user: {
@@ -155,12 +200,49 @@ app.post("/api/auth/login", async (req, res) => {
     }
 });
 
+// Auth: Taarifa za mtumiaji wa sasa
+app.get("/api/auth/me", authMiddleware, (req, res) => {
+    res.json({ user: req.user });
+});
+
+// Auth: Badili password ya akaunti
+app.post("/api/auth/change-password", authMiddleware, async (req, res) => {
+    const { current_password, new_password } = req.body || {};
+    if (!current_password || !new_password) {
+        return res.status(400).json({ error: "current_password na new_password zinahitajika" });
+    }
+    if (String(new_password).length < 6) {
+        return res.status(400).json({ error: "Password mpya iwe angalau herufi 6" });
+    }
+
+    try {
+        const result = await pool.query(
+            "SELECT password_hash FROM users WHERE id = $1",
+            [req.user.id]
+        );
+        const row = result.rows[0];
+        if (!row || !(await bcrypt.compare(current_password, row.password_hash))) {
+            return res.status(401).json({ error: "Password ya sasa si sahihi" });
+        }
+
+        const nextHash = await bcrypt.hash(new_password, 10);
+        await pool.query(
+            "UPDATE users SET password_hash = $1 WHERE id = $2",
+            [nextHash, req.user.id]
+        );
+        res.json({ ok: true, message: "Password imebadilishwa" });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // APK: Sasisha location na hifadhi historia
 app.post("/api/update-location", async (req, res) => {
     const { id, jina_la_kifaa, latitude, longitude, accuracy } = req.body || {};
     if (!id || latitude == null || longitude == null) {
         return res.status(400).json({ error: "id, latitude na longitude zinahitajika" });
     }
+
     try {
         await pool.query(
             `INSERT INTO devices (id, device_name, latitude, longitude, accuracy, last_seen)
@@ -184,13 +266,20 @@ app.post("/api/update-location", async (req, res) => {
     }
 });
 
-// APK: Upload intruder photo
+// APK: Pakia picha ya intruder
 app.post("/api/upload-intruder-photo", async (req, res) => {
     const { id, reason, image_base64 } = req.body || {};
     if (!id || !image_base64) {
         return res.status(400).json({ error: "id na image_base64 zinahitajika" });
     }
+
     try {
+        await pool.query(
+            `INSERT INTO devices (id, device_name, last_seen)
+             VALUES ($1, $1, NOW())
+             ON CONFLICT (id) DO NOTHING`,
+            [id]
+        );
         await pool.query(
             `INSERT INTO intruder_photos (device_id, reason, image_base64)
              VALUES ($1, $2, $3)`,
@@ -208,7 +297,14 @@ app.post("/api/password-failed", async (req, res) => {
     if (!id) {
         return res.status(400).json({ error: "id inahitajika" });
     }
+
     try {
+        await pool.query(
+            `INSERT INTO devices (id, device_name, last_seen)
+             VALUES ($1, $1, NOW())
+             ON CONFLICT (id) DO NOTHING`,
+            [id]
+        );
         await pool.query(
             `INSERT INTO password_events (device_id, source, failed_attempts)
              VALUES ($1, $2, $3)`,
@@ -220,12 +316,19 @@ app.post("/api/password-failed", async (req, res) => {
     }
 });
 
-// User/Admin: Oanisha kifaa na mmiliki
+// User/Admin: Oanisha kifaa na akaunti
 app.post("/api/devices/claim", authMiddleware, async (req, res) => {
     const { device_id, device_name } = req.body || {};
-    if (!device_id) return res.status(400).json({ error: "device_id inahitajika" });
+    if (!device_id) {
+        return res.status(400).json({ error: "device_id inahitajika" });
+    }
+
     try {
-        const existing = await pool.query("SELECT id, owner_user_id FROM devices WHERE id = $1", [device_id]);
+        const existing = await pool.query(
+            "SELECT id, owner_user_id FROM devices WHERE id = $1",
+            [device_id]
+        );
+
         if (existing.rows.length === 0) {
             await pool.query(
                 `INSERT INTO devices (id, owner_user_id, device_name, last_seen)
@@ -234,10 +337,12 @@ app.post("/api/devices/claim", authMiddleware, async (req, res) => {
             );
             return res.json({ ok: true, id: device_id });
         }
+
         const ownerId = existing.rows[0].owner_user_id;
         if (ownerId && ownerId !== req.user.id && req.user.role !== "admin") {
             return res.status(403).json({ error: "Kifaa hiki tayari kimesajiliwa na mtumiaji mwingine" });
         }
+
         await pool.query(
             `UPDATE devices
              SET owner_user_id = $1, device_name = COALESCE($2, device_name)
@@ -250,14 +355,22 @@ app.post("/api/devices/claim", authMiddleware, async (req, res) => {
     }
 });
 
-// Dashboard: Orodha ya vifaa
+// User/Admin: Orodha ya vifaa (Admin anaona vyote + email ya mmiliki; User anaona vyake)
 app.get("/api/devices", authMiddleware, async (req, res) => {
     try {
         const result =
             req.user.role === "admin"
-                ? await pool.query("SELECT * FROM devices ORDER BY last_seen DESC")
+                ? await pool.query(
+                      `SELECT d.*, u.email AS owner_email
+                       FROM devices d
+                       LEFT JOIN users u ON u.id = d.owner_user_id
+                       ORDER BY d.last_seen DESC`
+                  )
                 : await pool.query(
-                      "SELECT * FROM devices WHERE owner_user_id = $1 ORDER BY last_seen DESC",
+                      `SELECT *
+                       FROM devices
+                       WHERE owner_user_id = $1
+                       ORDER BY last_seen DESC`,
                       [req.user.id]
                   );
         res.json({ devices: result.rows });
@@ -266,14 +379,41 @@ app.get("/api/devices", authMiddleware, async (req, res) => {
     }
 });
 
-// Dashboard: Historia ya location (polyline)
+// User/Admin: Futa kifaa (mmiliki au admin pekee)
+app.delete("/api/devices/:id", authMiddleware, async (req, res) => {
+    try {
+        const dev = await pool.query(
+            "SELECT owner_user_id FROM devices WHERE id = $1",
+            [req.params.id]
+        );
+        if (!dev.rows.length) {
+            return res.status(404).json({ error: "Kifaa hakijapatikana" });
+        }
+        if (!canAccessDevice(req, dev.rows[0].owner_user_id)) {
+            return res.status(403).json({ error: "Hairuhusiwi kufuta kifaa hiki" });
+        }
+
+        await pool.query("DELETE FROM devices WHERE id = $1", [req.params.id]);
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// User/Admin: Historia ya location
 app.get("/api/devices/:id/history", authMiddleware, async (req, res) => {
     try {
-        const dev = await pool.query("SELECT owner_user_id FROM devices WHERE id = $1", [req.params.id]);
-        if (!dev.rows.length) return res.status(404).json({ error: "Kifaa hakijapatikana" });
-        if (req.user.role !== "admin" && dev.rows[0].owner_user_id !== req.user.id) {
-            return res.status(403).json({ error: "Hairuhusiwi kuona kifaa hiki" });
+        const dev = await pool.query(
+            "SELECT owner_user_id FROM devices WHERE id = $1",
+            [req.params.id]
+        );
+        if (!dev.rows.length) {
+            return res.status(404).json({ error: "Kifaa hakijapatikana" });
         }
+        if (!canAccessDevice(req, dev.rows[0].owner_user_id)) {
+            return res.status(403).json({ error: "Hairuhusiwi kuona historia ya kifaa hiki" });
+        }
+
         const history = await pool.query(
             `SELECT latitude, longitude, accuracy, recorded_at
              FROM location_history
@@ -288,14 +428,20 @@ app.get("/api/devices/:id/history", authMiddleware, async (req, res) => {
     }
 });
 
-// Dashboard: Picha za makosa za kifaa
+// User/Admin: Picha za makosa za kifaa
 app.get("/api/get-intruder-photos/:id", authMiddleware, async (req, res) => {
     try {
-        const dev = await pool.query("SELECT owner_user_id FROM devices WHERE id = $1", [req.params.id]);
-        if (!dev.rows.length) return res.json({ photos: [] });
-        if (req.user.role !== "admin" && dev.rows[0].owner_user_id !== req.user.id) {
+        const dev = await pool.query(
+            "SELECT owner_user_id FROM devices WHERE id = $1",
+            [req.params.id]
+        );
+        if (!dev.rows.length) {
+            return res.json({ photos: [] });
+        }
+        if (!canAccessDevice(req, dev.rows[0].owner_user_id)) {
             return res.status(403).json({ error: "Hairuhusiwi kuona picha hizi" });
         }
+
         const photos = await pool.query(
             `SELECT id, device_id, reason, image_base64, captured_at
              FROM intruder_photos
@@ -310,17 +456,65 @@ app.get("/api/get-intruder-photos/:id", authMiddleware, async (req, res) => {
     }
 });
 
+// Admin: Orodha ya watumiaji wote
+app.get("/api/admin/users", authMiddleware, adminOnly, async (_req, res) => {
+    try {
+        const users = await pool.query(
+            "SELECT id, full_name, email, role, created_at FROM users ORDER BY created_at DESC"
+        );
+        res.json({ users: users.rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Admin: Badilisha role ya mtumiaji ('user' <-> 'admin')
+app.patch("/api/admin/users/:id/role", authMiddleware, adminOnly, async (req, res) => {
+    const role = String((req.body || {}).role || "").toLowerCase().trim();
+    if (!ALLOWED_ROLES.has(role)) {
+        return res.status(400).json({ error: "Role iwe 'user' au 'admin'" });
+    }
+
+    try {
+        const result = await pool.query(
+            `UPDATE users
+             SET role = $1
+             WHERE id = $2
+             RETURNING id, full_name, email, role, created_at`,
+            [role, req.params.id]
+        );
+        if (!result.rows.length) {
+            return res.status(404).json({ error: "Mtumiaji hajapatikana" });
+        }
+        res.json({ user: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // Admin: Muhtasari kamili wa usalama
 app.get("/api/admin/security-summary", authMiddleware, adminOnly, async (_req, res) => {
     try {
         const [photos, events, users] = await Promise.all([
             pool.query(
                 `SELECT id, device_id, reason, image_base64, captured_at
-                 FROM intruder_photos ORDER BY captured_at DESC LIMIT 50`
+                 FROM intruder_photos
+                 ORDER BY captured_at DESC
+                 LIMIT 50`
             ),
-            pool.query("SELECT * FROM password_events ORDER BY recorded_at DESC LIMIT 100"),
-            pool.query("SELECT id, full_name, email, role, created_at FROM users ORDER BY created_at DESC")
+            pool.query(
+                `SELECT *
+                 FROM password_events
+                 ORDER BY recorded_at DESC
+                 LIMIT 100`
+            ),
+            pool.query(
+                `SELECT id, full_name, email, role, created_at
+                 FROM users
+                 ORDER BY created_at DESC`
+            )
         ]);
+
         res.json({
             photos: photos.rows,
             events: events.rows,
