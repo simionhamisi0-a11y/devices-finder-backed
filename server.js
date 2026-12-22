@@ -8,13 +8,14 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
 
-const DATABASE_URL = process.env.DATABASE_URL = process.env.DATABASE_URL ||
-"postgresql://devices_finder_db_user:eaSbv94oApCdbLl0t1IQcUcdw9rOm7gW@dpg-dcklg5btqb8s73f10vh0-a/devices_finder_db";
-if (!DATABASE_URL) {
-    throw new Error("DATABASE_URL is missing in environment variables.");
+const DATABASE_URL = process.env.DATABASE_URL;
+const JWT_SECRET = process.env.JWT_SECRET;
+
+if (!DATABASE_URL || !JWT_SECRET) {
+    console.error("Missing required environment variables: DATABASE_URL and JWT_SECRET.");
+    process.exit(1);
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || "devices-finder-secret-change-me";
 const PORT = process.env.PORT || 3000;
 const ALLOWED_ROLES = new Set(["user", "admin"]);
 
@@ -35,8 +36,9 @@ async function seedAdmin() {
         `INSERT INTO users (full_name, email, password_hash, role)
          VALUES ($1, $2, $3, 'admin')
          ON CONFLICT (email) DO UPDATE
-         SET role = 'admin', full_name = COALESCE(EXCLUDED.full_name, users.full_name)`,
-        [adminName, adminEmail, hash]
+         SET role = 'admin',
+             full_name = COALESCE(NULLIF($4, ''), users.full_name)`,
+        [adminName, adminEmail, hash, adminName]
     );
     console.log(`Admin account ensured for ${adminEmail}`);
 }
@@ -92,10 +94,9 @@ async function initDatabase() {
     console.log("PostgreSQL tables ready.");
 }
 
-// Middleware ya uthibitisho wa JWT (inavuta role ya sasa kutoka DB ili mabadiliko ya role yafanye kazi mara moja)
 async function authMiddleware(req, res, next) {
     const header = req.headers.authorization || "";
-    const token = header.startsWith("Bearer ") ? header.slice(7) : null;
+    const token = header.startsWith("Bearer ") ? header.slice(7).trim() : null;
     if (!token) {
         return res.status(401).json({ error: "Token inahitajika" });
     }
@@ -137,13 +138,16 @@ app.get("/", async (_req, res) => {
     }
 });
 
-// Auth: Sajili mtumiaji (daima huanza na role = 'user')
+// Auth: Sajili mtumiaji (role ya kuanzia ni 'user')
 app.post("/api/auth/register", async (req, res) => {
-    const { full_name, email, password } = req.body || {};
+    const full_name = String((req.body || {}).full_name || "Mtumiaji").trim();
+    const email = String((req.body || {}).email || "").toLowerCase().trim();
+    const password = String((req.body || {}).password || "");
+
     if (!email || !password) {
         return res.status(400).json({ error: "Email na password zinahitajika" });
     }
-    if (String(password).length < 6) {
+    if (password.length < 6) {
         return res.status(400).json({ error: "Password iwe angalau herufi 6" });
     }
 
@@ -153,7 +157,7 @@ app.post("/api/auth/register", async (req, res) => {
             `INSERT INTO users (full_name, email, password_hash, role)
              VALUES ($1, $2, $3, 'user')
              RETURNING id, full_name, email, role, created_at`,
-            [full_name || "Mtumiaji", String(email).toLowerCase().trim(), hash]
+            [full_name || "Mtumiaji", email, hash]
         );
         res.status(201).json({ user: result.rows[0] });
     } catch (err) {
@@ -166,16 +170,15 @@ app.post("/api/auth/register", async (req, res) => {
 
 // Auth: Ingia (User au Admin)
 app.post("/api/auth/login", async (req, res) => {
-    const { email, password } = req.body || {};
+    const email = String((req.body || {}).email || "").toLowerCase().trim();
+    const password = String((req.body || {}).password || "");
+
     if (!email || !password) {
         return res.status(400).json({ error: "Email na password zinahitajika" });
     }
 
     try {
-        const result = await pool.query(
-            "SELECT * FROM users WHERE email = $1",
-            [String(email).toLowerCase().trim()]
-        );
+        const result = await pool.query("SELECT * FROM users WHERE email = $1", [email]);
         const user = result.rows[0];
         if (!user || !(await bcrypt.compare(password, user.password_hash))) {
             return res.status(401).json({ error: "Taarifa za kuingia si sahihi" });
@@ -208,11 +211,13 @@ app.get("/api/auth/me", authMiddleware, (req, res) => {
 
 // Auth: Badili password ya akaunti
 app.post("/api/auth/change-password", authMiddleware, async (req, res) => {
-    const { current_password, new_password } = req.body || {};
+    const current_password = String((req.body || {}).current_password || "");
+    const new_password = String((req.body || {}).new_password || "");
+
     if (!current_password || !new_password) {
         return res.status(400).json({ error: "current_password na new_password zinahitajika" });
     }
-    if (String(new_password).length < 6) {
+    if (new_password.length < 6) {
         return res.status(400).json({ error: "Password mpya iwe angalau herufi 6" });
     }
 
@@ -239,7 +244,10 @@ app.post("/api/auth/change-password", authMiddleware, async (req, res) => {
 
 // APK: Sasisha location na hifadhi historia
 app.post("/api/update-location", async (req, res) => {
-    const { id, jina_la_kifaa, latitude, longitude, accuracy } = req.body || {};
+    const id = String((req.body || {}).id || "").trim();
+    const jina_la_kifaa = String((req.body || {}).jina_la_kifaa || "").trim();
+    const { latitude, longitude, accuracy } = req.body || {};
+
     if (!id || latitude == null || longitude == null) {
         return res.status(400).json({ error: "id, latitude na longitude zinahitajika" });
     }
@@ -249,7 +257,7 @@ app.post("/api/update-location", async (req, res) => {
             `INSERT INTO devices (id, device_name, latitude, longitude, accuracy, last_seen)
              VALUES ($1, $2, $3, $4, $5, NOW())
              ON CONFLICT (id) DO UPDATE SET
-               device_name = COALESCE(EXCLUDED.device_name, devices.device_name),
+               device_name = COALESCE(NULLIF(EXCLUDED.device_name, ''), devices.device_name),
                latitude = EXCLUDED.latitude,
                longitude = EXCLUDED.longitude,
                accuracy = EXCLUDED.accuracy,
@@ -269,7 +277,10 @@ app.post("/api/update-location", async (req, res) => {
 
 // APK: Pakia picha ya intruder
 app.post("/api/upload-intruder-photo", async (req, res) => {
-    const { id, reason, image_base64 } = req.body || {};
+    const id = String((req.body || {}).id || "").trim();
+    const reason = String((req.body || {}).reason || "Kukosea nenosiri mara 3").trim();
+    const image_base64 = (req.body || {}).image_base64;
+
     if (!id || !image_base64) {
         return res.status(400).json({ error: "id na image_base64 zinahitajika" });
     }
@@ -284,7 +295,7 @@ app.post("/api/upload-intruder-photo", async (req, res) => {
         await pool.query(
             `INSERT INTO intruder_photos (device_id, reason, image_base64)
              VALUES ($1, $2, $3)`,
-            [id, reason || "Kukosea nenosiri mara 3", image_base64]
+            [id, reason, image_base64]
         );
         res.json({ ok: true });
     } catch (err) {
@@ -294,7 +305,10 @@ app.post("/api/upload-intruder-photo", async (req, res) => {
 
 // APK: Logi ya makosa ya nenosiri
 app.post("/api/password-failed", async (req, res) => {
-    const { id, source, failed_attempts } = req.body || {};
+    const id = String((req.body || {}).id || "").trim();
+    const source = String((req.body || {}).source || "app").trim();
+    const failed_attempts = Number((req.body || {}).failed_attempts || 1);
+
     if (!id) {
         return res.status(400).json({ error: "id inahitajika" });
     }
@@ -309,7 +323,7 @@ app.post("/api/password-failed", async (req, res) => {
         await pool.query(
             `INSERT INTO password_events (device_id, source, failed_attempts)
              VALUES ($1, $2, $3)`,
-            [id, source || "app", Number(failed_attempts || 1)]
+            [id, source, failed_attempts]
         );
         res.json({ ok: true });
     } catch (err) {
@@ -317,9 +331,11 @@ app.post("/api/password-failed", async (req, res) => {
     }
 });
 
-// User/Admin: Oanisha kifaa na akaunti
+// User/Admin: Oanisha kifaa na akaunti (Admin anaweza ku-claim/kuhamisha kifaa chochote)
 app.post("/api/devices/claim", authMiddleware, async (req, res) => {
-    const { device_id, device_name } = req.body || {};
+    const device_id = String((req.body || {}).device_id || "").trim();
+    const device_name = String((req.body || {}).device_name || "").trim();
+
     if (!device_id) {
         return res.status(400).json({ error: "device_id inahitajika" });
     }
@@ -346,9 +362,9 @@ app.post("/api/devices/claim", authMiddleware, async (req, res) => {
 
         await pool.query(
             `UPDATE devices
-             SET owner_user_id = $1, device_name = COALESCE($2, device_name)
+             SET owner_user_id = $1, device_name = COALESCE(NULLIF($2, ''), device_name)
              WHERE id = $3`,
-            [req.user.id, device_name || null, device_id]
+            [req.user.id, device_name, device_id]
         );
         res.json({ ok: true, id: device_id });
     } catch (err) {
@@ -356,7 +372,7 @@ app.post("/api/devices/claim", authMiddleware, async (req, res) => {
     }
 });
 
-// User/Admin: Orodha ya vifaa (Admin anaona vyote + email ya mmiliki; User anaona vyake)
+// User/Admin: Orodha ya vifaa
 app.get("/api/devices", authMiddleware, async (req, res) => {
     try {
         const result =
@@ -380,7 +396,7 @@ app.get("/api/devices", authMiddleware, async (req, res) => {
     }
 });
 
-// User/Admin: Futa kifaa (mmiliki au admin pekee)
+// User/Admin: Futa kifaa (mmiliki au admin)
 app.delete("/api/devices/:id", authMiddleware, async (req, res) => {
     try {
         const dev = await pool.query(
