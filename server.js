@@ -10,6 +10,7 @@ app.use(express.json({ limit: "15mb" }));
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const JWT_SECRET = process.env.JWT_SECRET;
+const RESET_KEY = process.env.RESET_KEY || "";
 
 if (!DATABASE_URL || !JWT_SECRET) {
     console.error("Missing required environment variables: DATABASE_URL and JWT_SECRET.");
@@ -209,34 +210,52 @@ app.get("/api/auth/me", authMiddleware, (req, res) => {
     res.json({ user: req.user });
 });
 
-// Auth: Badili password ya akaunti
+// Auth: Badili password ukiwa tayari umeingia (User & Admin)
 app.post("/api/auth/change-password", authMiddleware, async (req, res) => {
     const current_password = String((req.body || {}).current_password || "");
     const new_password = String((req.body || {}).new_password || "");
 
-    if (!current_password || !new_password) {
-        return res.status(400).json({ error: "current_password na new_password zinahitajika" });
-    }
-    if (new_password.length < 6) {
-        return res.status(400).json({ error: "Password mpya iwe angalau herufi 6" });
+    if (!current_password || new_password.length < 6) {
+        return res.status(400).json({ error: "Weka current_password na new_password (angalau herufi 6)" });
     }
 
     try {
-        const result = await pool.query(
-            "SELECT password_hash FROM users WHERE id = $1",
-            [req.user.id]
-        );
-        const row = result.rows[0];
-        if (!row || !(await bcrypt.compare(current_password, row.password_hash))) {
+        const found = await pool.query("SELECT password_hash FROM users WHERE id = $1", [req.user.id]);
+        if (!found.rows.length || !(await bcrypt.compare(current_password, found.rows[0].password_hash))) {
             return res.status(401).json({ error: "Password ya sasa si sahihi" });
         }
-
-        const nextHash = await bcrypt.hash(new_password, 10);
-        await pool.query(
-            "UPDATE users SET password_hash = $1 WHERE id = $2",
-            [nextHash, req.user.id]
-        );
+        const hash = await bcrypt.hash(new_password, 10);
+        await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [hash, req.user.id]);
         res.json({ ok: true, message: "Password imebadilishwa" });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Auth: Reset password ukiwa nje kwa kutumia RESET_KEY ya Render
+app.post("/api/auth/reset-password", async (req, res) => {
+    const email = String((req.body || {}).email || "").toLowerCase().trim();
+    const new_password = String((req.body || {}).new_password || "");
+    const reset_key = String((req.body || {}).reset_key || "").trim();
+
+    if (!RESET_KEY || reset_key !== RESET_KEY) {
+        return res.status(403).json({ error: "Reset key si sahihi au haijawekwa kwenye server" });
+    }
+    if (!email || new_password.length < 6) {
+        return res.status(400).json({ error: "Email na new_password (angalau herufi 6) zinahitajika" });
+    }
+
+    try {
+        const hash = await bcrypt.hash(new_password, 10);
+        const updated = await pool.query(
+            `UPDATE users SET password_hash = $1 WHERE email = $2
+             RETURNING id, email, role`,
+            [hash, email]
+        );
+        if (!updated.rows.length) {
+            return res.status(404).json({ error: "Akaunti haikupatikana" });
+        }
+        res.json({ ok: true, message: "Password ime-resetiwa", user: updated.rows[0] });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -396,7 +415,7 @@ app.get("/api/devices", authMiddleware, async (req, res) => {
     }
 });
 
-// User/Admin: Futa kifaa (mmiliki au admin)
+// User/Admin: Futa kifaa
 app.delete("/api/devices/:id", authMiddleware, async (req, res) => {
     try {
         const dev = await pool.query(
@@ -485,7 +504,7 @@ app.get("/api/admin/users", authMiddleware, adminOnly, async (_req, res) => {
     }
 });
 
-// Admin: Badilisha role ya mtumiaji ('user' <-> 'admin')
+// Admin: Badilisha role ya mtumiaji
 app.patch("/api/admin/users/:id/role", authMiddleware, adminOnly, async (req, res) => {
     const role = String((req.body || {}).role || "").toLowerCase().trim();
     if (!ALLOWED_ROLES.has(role)) {
@@ -504,6 +523,29 @@ app.patch("/api/admin/users/:id/role", authMiddleware, adminOnly, async (req, re
             return res.status(404).json({ error: "Mtumiaji hajapatikana" });
         }
         res.json({ user: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Admin: Reset password ya mtumiaji yeyote
+app.post("/api/admin/users/:id/reset-password", authMiddleware, adminOnly, async (req, res) => {
+    const new_password = String((req.body || {}).new_password || "");
+    if (new_password.length < 6) {
+        return res.status(400).json({ error: "new_password iwe angalau herufi 6" });
+    }
+
+    try {
+        const hash = await bcrypt.hash(new_password, 10);
+        const updated = await pool.query(
+            `UPDATE users SET password_hash = $1 WHERE id = $2
+             RETURNING id, email, role`,
+            [hash, req.params.id]
+        );
+        if (!updated.rows.length) {
+            return res.status(404).json({ error: "Mtumiaji hajapatikana" });
+        }
+        res.json({ ok: true, user: updated.rows[0] });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
